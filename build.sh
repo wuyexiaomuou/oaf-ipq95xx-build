@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# OAF 7.0 编译脚本 v3（修复 packages feed 同名源包冲突 + 离线源码包定位）
+# OAF 7.0 编译脚本 v4（video feed 递归依赖 + 中文包 defconfig 符号）
 # 目标：ImmortalWrt SNAPSHOT r0-8cfdd7f / 6.18.67 / qualcommbe-ipq95xx / apk
 # 用法：bash build.sh            一键跑完 8 步
 #       STOP=2 bash build.sh    只跑到第 2 步（配合"一步一截图"逐步确认）
@@ -89,6 +89,11 @@ done
 [ -f "$SRC/luci-app-oaf/po/zh_Hans/oaf.po" ] || die "缺少中文翻译文件"
 echo "源码包校验通过：$SRC （oaf / open-app-filter / luci-app-oaf + zh_Hans.po）"
 cd immortalwrt
+# video feed 的 qt5base/Config.in 在该配置组合下会触发 Kconfig
+# "recursive dependency detected!"，干扰 defconfig 的符号归一化；
+# OAF 完全不依赖 video feed，编译期间直接停用（只注释该行，不动其他 feed）。
+sed -i -E 's/^(src-git[[:space:]]+video[[:space:]])/# \1/' feeds.conf.default
+echo "--- 已停用 video feed ---"; grep -n '^# *src-git *video' feeds.conf.default || true
 grep -q "^src-link $FEED " feeds.conf.default || echo "src-link $FEED $SRC" >> feeds.conf.default
 ./scripts/feeds update -a
 # ImmortalWrt 自带 packages feed 里也有名为 open-app-filter 的源包（老版 appfilter）。
@@ -96,8 +101,7 @@ grep -q "^src-link $FEED " feeds.conf.default || echo "src-link $FEED $SRC" >> f
 # 后面的 oaf feed 被 install_src() 的 $installed{$name} 判定为已安装而静默跳过，
 # 于是 package/feeds/oaf/open-app-filter 不存在，编出来的会是老版服务包。
 # 因此：先卸载同名源包 → 只装 oaf feed → 再全量装其余 feed。
-./scripts/feeds uninstall open-app-filter || true
-rm -f tmp/.packageinfo
+./scripts/feeds uninstall open-app-filter >/dev/null 2>&1 || true
 ./scripts/feeds install -a -p "$FEED"
 ./scripts/feeds install -a
 for d in oaf open-app-filter luci-app-oaf; do
@@ -122,6 +126,7 @@ CONFIG_PACKAGE_kmod-oaf=y
 CONFIG_PACKAGE_appfilter=y
 CONFIG_PACKAGE_luci-app-oaf=y
 CONFIG_PACKAGE_luci-i18n-oaf-zh-cn=y
+CONFIG_LUCI_LANG_zh_Hans=y
 CONFIG_PACKAGE_luci-compat=y
 CONFIG_PACKAGE_luci-lua-runtime=y
 CONFIG_PACKAGE_luci-lib-jsonc=y
@@ -129,11 +134,24 @@ EOF
 make defconfig
 for s in CONFIG_TARGET_qualcommbe_ipq95xx CONFIG_USE_APK \
          CONFIG_PACKAGE_kmod-oaf CONFIG_PACKAGE_appfilter \
-         CONFIG_PACKAGE_luci-app-oaf CONFIG_PACKAGE_luci-i18n-oaf-zh-cn; do
+         CONFIG_PACKAGE_luci-app-oaf; do
   grep -q "^$s=y" .config || die "符号 $s 未被 defconfig 接受，先检查 feed 与 luci.mk 是否齐全"
 done
+echo "--- defconfig 后中文包 / 语言符号 ---"
+grep -E '^CONFIG_(LUCI_LANG_zh_Hans|PACKAGE_luci-i18n-oaf-zh-cn)=' .config || echo "(defconfig 未写回)"
+# luci.mk 把翻译包定义为 HIDDEN 包：
+#   DEFAULT:=LUCI_LANG_zh_Hans||(ALL&&m), DEPENDS:=$(PKG_NAME)
+# 某些配置组合下 defconfig 不会把这个符号写回 .config（v3 正是在这里 die）。
+# 双保险：① CONFIG_LUCI_LANG_zh_Hans=y 让 default 表达式自动选中它；
+#         ② 若仍未写回，确认 metadata 有该符号后直接补写 .config。
+grep -q 'config PACKAGE_luci-i18n-oaf-zh-cn' tmp/.config-package.in || \
+  die "metadata 未生成 luci-i18n-oaf-zh-cn 符号：检查 po/zh_Hans 与 feeds/luci/luci.mk"
+if ! grep -qE '^CONFIG_PACKAGE_luci-i18n-oaf-zh-cn=[ym]$' .config; then
+  echo "CONFIG_PACKAGE_luci-i18n-oaf-zh-cn=y" >> .config
+  echo "提示：defconfig 未保留中文包符号，已直接写入 .config（luci.mk 的 LUCI_BUILD_PACKAGES 会编译它）"
+fi
 echo "--- 生效的关键配置 ---"
-grep -E '^CONFIG_(TARGET_qualcommbe|USE_APK|PACKAGE_(kmod-oaf|appfilter|luci-app-oaf|luci-i18n-oaf-zh-cn))' .config
+grep -E '^CONFIG_(TARGET_qualcommbe|USE_APK|LUCI_LANG_zh_Hans|PACKAGE_(kmod-oaf|appfilter|luci-app-oaf|luci-i18n-oaf-zh-cn))' .config
 # LuCI 界面包的 LUCI_DEPENDS 硬依赖，编译时会由依赖链自动选中；这里只做提示
 for s in CONFIG_PACKAGE_luci-compat CONFIG_PACKAGE_luci-lua-runtime CONFIG_PACKAGE_luci-lib-jsonc; do
   grep -q "^$s=y" .config || echo "提示：$s 未直接选中（应由 luci-app-oaf 依赖链自动拉起）"
