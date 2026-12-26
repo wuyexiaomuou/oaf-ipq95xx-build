@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# OAF 7.0 编译脚本 v4（video feed 递归依赖 + 中文包 defconfig 符号）
+# OAF 7.0 编译脚本 v5（apk 解包校验改走构建树 oaf.ko + 修正 .vermagic 语义）
 # 目标：ImmortalWrt SNAPSHOT r0-8cfdd7f / 6.18.67 / qualcommbe-ipq95xx / apk
 # 用法：bash build.sh            一键跑完 8 步
 #       STOP=2 bash build.sh    只跑到第 2 步（配合"一步一截图"逐步确认）
@@ -164,23 +164,27 @@ make -j"$JOBS" toolchain/install V=s
 step 6
 log "6/8 编译内核（kmod 的 vermagic 由这里决定，最耗时）"
 make -j"$JOBS" target/linux/compile V=s
-LINUXDIR=$(find build_dir -mindepth 2 -maxdepth 5 -type d -name 'linux-6.18*' -print -quit)
+# 直接定位 target 内核树（不要 -name 'linux-6.18*' 全盘找，会先命中 toolchain 的同名目录）
+LINUXDIR=$(find build_dir -mindepth 2 -maxdepth 6 -type f -name '.vermagic' \
+           -path '*linux-qualcommbe_ipq95xx*' -printf '%h\n' -quit)
+[ -n "$LINUXDIR" ] || LINUXDIR=$(find build_dir -mindepth 2 -maxdepth 5 \
+           -type d -name 'linux-6.18*' -path '*linux-qualcommbe_ipq95xx*' -print -quit)
 echo "构建树内核目录: ${LINUXDIR:-未找到}"
 if [ -n "${LINUXDIR:-}" ]; then
-  echo "--- 构建树 .vermagic ---"; cat "$LINUXDIR/.vermagic" 2>/dev/null || echo "(无 .vermagic 文件)"
+  # 注意：OpenWrt 的 .vermagic 文件存的是内核配置的 md5（kmod ABI hash），
+  # 不是 "6.18.67 SMP mod_unload aarch64" 这种字符串，不能拿来 grep 比对。
+  echo "--- 构建树 .vermagic（配置 md5，仅供诊断）---"
+  cat "$LINUXDIR/.vermagic" 2>/dev/null || echo "(无 .vermagic 文件)"
   echo "--- UTS_RELEASE ---"; grep UTS_RELEASE "$LINUXDIR/include/generated/utsrelease.h" 2>/dev/null || true
   echo "--- 关键内核配置 ---"
   grep -E '^CONFIG_(SMP|MODULES|MODVERSIONS|MODULE_UNLOAD|LOCALVERSION|NF_CONNTRACK)=' "$LINUXDIR/.config" 2>/dev/null || true
 fi
-echo "请把上面的 vermagic 与路由器 C1 截图的 '$VERMAGIC_OK' 比对，一致再继续。"
-if [ -n "${LINUXDIR:-}" ] && [ -f "$LINUXDIR/.vermagic" ]; then
-  if grep -qF "$VERMAGIC_OK" "$LINUXDIR/.vermagic"; then
-    echo "✔ 构建树 vermagic 硬校验通过：$VERMAGIC_OK"
-  else
-    die "构建树 vermagic 与路由器不一致（内容：$(cat "$LINUXDIR/.vermagic")）——已停止，避免编出装不上的 kmod"
-  fi
+UTS=$(grep UTS_RELEASE "$LINUXDIR/include/generated/utsrelease.h" 2>/dev/null || true)
+if [ -n "$UTS" ]; then
+  echo "$UTS" | grep -q '"6.18.67"' || die "内核版本不是 6.18.67，已停止"
+  echo "内核版本确认 6.18.67；真正的 vermagic 硬校验由第 8 步 oaf.ko 完成"
 else
-  echo "警告：未读到构建树 .vermagic，改由第 8 步 oaf.ko 内的 vermagic 做硬校验"
+  echo "提示：未读到 UTS_RELEASE，改由第 8 步 oaf.ko 的 vermagic 硬校验兜底"
 fi
 
 step 7
@@ -219,23 +223,37 @@ done
 
 echo; echo "===== 产物清单（应为 4 个 .apk）====="; ls -lh "$OUT"
 echo; echo "===== 校验 kmod-oaf 内容 ====="
-TMP=$(mktemp -d)
-for f in "$OUT"/kmod-oaf*.apk; do
-  echo "--- $f"
-  tar -xf "$f" -C "$TMP" 2>/dev/null || die "无法解包 $f"
-  for inner in "$TMP"/*.tar.gz; do
-    [ -f "$inner" ] && { mkdir -p "$TMP/data"; tar -xzf "$inner" -C "$TMP/data" 2>/dev/null || true; }
+# v4 在 GitHub runner 上用 GNU tar 直接解 .apk 报「无法解包」——apk-tools 的
+# .apk 是多段压缩归档，tar -xf 在部分组合下会返回非 0。其实四个包已正常产出，
+# 这道校验只是"假失败"。v5 改为：
+#   ① 主校验直接读构建树里编出的 oaf.ko（kmod-oaf 包内就是它的 strip 版，vermagic 相同）
+#   ② apk 解包降级为尽力而为的交叉验证，解不开只提示，不再误杀整个编译
+KO=$(find build_dir -type f -name 'oaf.ko' -print -quit)
+echo "构建树 oaf.ko: ${KO:-未找到}"
+if [ -z "$KO" ]; then
+  TMP=$(mktemp -d)
+  for f in "$OUT"/kmod-oaf*.apk; do
+    echo "--- 尝试解包 $f"
+    tar -xf "$f" -C "$TMP" --ignore-zeros 2>/dev/null || \
+      { gzip -dc "$f" 2>/dev/null | tar -xf - -C "$TMP" --ignore-zeros 2>/dev/null || true; }
+    while IFS= read -r inner; do
+      case "$inner" in
+        *.tar.gz) tar -xzf "$inner" -C "$TMP" 2>/dev/null || true ;;
+        *.tar.zst) zstd -dc "$inner" 2>/dev/null | tar -xf - -C "$TMP" 2>/dev/null || true ;;
+      esac
+    done < <(find "$TMP" -type f \( -name '*.tar.gz' -o -name '*.tar.zst' \) -print)
   done
-  KO=$(find "$TMP" -name 'oaf.ko' -print -quit)
-  [ -n "$KO" ] || die "包内未找到 oaf.ko"
-  echo "内核模块路径: ${KO#$TMP/}"
-  strings "$KO" > "$TMP/strings.txt" 2>/dev/null || true
-  VM=$(grep -m1 '^vermagic=' "$TMP/strings.txt" || true)
-  echo "模块 vermagic: ${VM:-(未读出)}"
-  echo "期望值      : vermagic=$VERMAGIC_OK"
-  [ "$VM" = "vermagic=$VERMAGIC_OK" ] || \
-    die "oaf.ko 的 vermagic 与路由器不一致（$VM）——禁止安装，把 build.log 截图发我"
-done
-rm -rf "$TMP"
+  KO=$(find "$TMP" -type f -name 'oaf.ko' -print -quit)
+  echo "解包得到 oaf.ko: ${KO:-未找到（仅提示，不阻断）}"
+fi
+[ -n "$KO" ] || die "构建树与 apk 包内均未找到 oaf.ko，产物可疑，把 build.log 发我定位"
+echo "内核模块路径: $KO"
+strings "$KO" > "$WORK/oaf_strings.txt" 2>/dev/null || true
+VM=$(grep -m1 '^vermagic=' "$WORK/oaf_strings.txt" || true)
+echo "模块 vermagic: ${VM:-(未读出)}"
+echo "期望值      : vermagic=$VERMAGIC_OK"
+[ "$VM" = "vermagic=$VERMAGIC_OK" ] || \
+  die "oaf.ko 的 vermagic 与路由器不一致（$VM）——禁止安装，把 build.log 截图发我"
+echo "✔ oaf.ko vermagic 硬校验通过：$VERMAGIC_OK"
 echo
 echo "完成。把 out/ 里的 .apk 上传到路由器 /tmp/oaf，再按一步一截图流程安装。"
