@@ -24,6 +24,20 @@ jobs:
           echo "===== 清理后磁盘 ====="
           df -h /
 
+      - name: 核对仓库文件齐全
+        shell: bash
+        run: |
+          echo "===== 仓库根目录 ====="
+          ls -la
+          test -f build.sh || { echo "!!! 缺少 build.sh（请上传到仓库根目录）"; exit 1; }
+          test -f .github/workflows/build.yml || { echo "!!! workflow 路径不对"; exit 1; }
+          bash -n build.sh && echo "✔ build.sh 语法通过"
+          if [ -f OpenAppFilter-src.tar.gz ]; then
+            echo "✔ 离线源码包已上传，sha256:"; sha256sum OpenAppFilter-src.tar.gz
+          else
+            echo "提示：未上传离线源码包，脚本将自动 git clone OAF 源码"
+          fi
+
       - name: 编译（脚本内含 8 步自检）
         shell: bash
         run: bash build.sh 2>&1 | tee build.log
@@ -44,6 +58,13 @@ jobs:
                  "$D/.config" 2>/dev/null || true
           fi
           echo "期望值: 6.18.67 SMP mod_unload aarch64"
+          if [ -n "$D" ] && [ -f "$D/.vermagic" ]; then
+            grep -qF '6.18.67 SMP mod_unload aarch64' "$D/.vermagic" || {
+              echo "!!! 构建树 vermagic 与路由器不一致，产物不可用"; exit 1; }
+            echo "✔ vermagic 硬校验通过"
+          else
+            echo "警告: 未读到 .vermagic，以 build.sh 第 8 步 oaf.ko 校验为准"
+          fi
 
       - name: 打印产物 sha256
         shell: bash
