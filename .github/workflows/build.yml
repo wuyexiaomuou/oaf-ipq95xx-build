@@ -1,0 +1,67 @@
+name: Build OAF 7.0 for ipq95xx (6.18.67)
+
+# 只在 Actions 页面手动点 "Run workflow" 时执行，不会 push 就触发
+on:
+  workflow_dispatch:
+
+env:
+  WORK: ${{ github.workspace }}/build
+  JOBS: 4
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360          # 免费版单 job 上限 6 小时，实跑约 40~120 分钟
+    steps:
+      - name: 检出仓库（build.sh 与离线源码包）
+        uses: actions/checkout@v4
+
+      - name: 释放 runner 磁盘（默认仅约 14 GB 可用）
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/lib/jvm /usr/share/swift || true
+          sudo apt-get clean || true
+          echo "===== 清理后磁盘 ====="
+          df -h /
+
+      - name: 编译（脚本内含 8 步自检）
+        shell: bash
+        run: bash build.sh 2>&1 | tee build.log
+
+      - name: 打印内核 vermagic 基线供核对
+        if: always()
+        shell: bash
+        run: |
+          echo "===== 构建树内核 vermagic ====="
+          D=$(find "$WORK/immortalwrt/build_dir" -mindepth 2 -maxdepth 5 \
+                  -type d -name 'linux-6.18*' -print -quit)
+          echo "内核树: ${D:-未找到}"
+          if [ -n "$D" ]; then
+            cat "$D/.vermagic" 2>/dev/null || true
+            echo
+            grep UTS_RELEASE "$D/include/generated/utsrelease.h" 2>/dev/null || true
+            grep -E '^CONFIG_(SMP|MODULES|MODVERSIONS|MODULE_UNLOAD|LOCALVERSION|NF_CONNTRACK)=' \
+                 "$D/.config" 2>/dev/null || true
+          fi
+          echo "期望值: 6.18.67 SMP mod_unload aarch64"
+
+      - name: 打印产物 sha256
+        shell: bash
+        run: sha256sum "$WORK"/out/*.apk
+
+      - name: 上传四个 .apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: oaf-apk-packages
+          path: ${{ github.workspace }}/build/out/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 上传构建日志（排错用）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 30
