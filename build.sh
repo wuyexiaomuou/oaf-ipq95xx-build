@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# OAF 7.0 编译脚本 v2（修订版）
+# OAF 7.0 编译脚本 v3（修复 packages feed 同名源包冲突 + 离线源码包定位）
 # 目标：ImmortalWrt SNAPSHOT r0-8cfdd7f / 6.18.67 / qualcommbe-ipq95xx / apk
 # 用法：bash build.sh            一键跑完 8 步
 #       STOP=2 bash build.sh    只跑到第 2 步（配合"一步一截图"逐步确认）
@@ -11,6 +11,7 @@ set -euo pipefail
 
 COMMIT=8cfdd7fbf9c7d707152f40da328853c713bd357c   # = 固件 DISTRIB_REVISION r0-8cfdd7f
 WORK=$(realpath -m "${WORK:-$HOME/oaf-build}")
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)   # 脚本所在绝对目录，供定位离线源码包（cd 后仍有效）
 JOBS="${JOBS:-$(nproc)}"
 OUT="$WORK/out"
 SRC="$WORK/OpenAppFilter"
@@ -67,11 +68,18 @@ step 3
 log "3/8 准备 OAF 源码并注册为 src-link 本地 feed"
 cd "$WORK"
 if [ ! -f "$SRC/oaf/Makefile" ]; then
-  if [ -f "$WORK/OpenAppFilter-src.tar.gz" ]; then
-    tar -xzf "$WORK/OpenAppFilter-src.tar.gz" -C "$WORK"
-  elif [ -f "$(dirname "$0")/OpenAppFilter-src.tar.gz" ]; then
-    tar -xzf "$(dirname "$0")/OpenAppFilter-src.tar.gz" -C "$WORK"
+  # 兼容三种放置方式：$WORK/build 内、脚本所在目录（本地 WSL）、GitHub 仓库根目录（Actions）
+  TARBALL=""
+  for c in "$WORK/OpenAppFilter-src.tar.gz" \
+           "$SCRIPT_DIR/OpenAppFilter-src.tar.gz" \
+           "${GITHUB_WORKSPACE:+$GITHUB_WORKSPACE/OpenAppFilter-src.tar.gz}"; do
+    [ -n "$c" ] && [ -f "$c" ] && { TARBALL="$c"; break; }
+  done
+  if [ -n "$TARBALL" ]; then
+    echo "使用离线源码包: $TARBALL"
+    tar -xzf "$TARBALL" -C "$WORK"
   else
+    echo "未找到离线源码包，回退 git clone（源码版本可能漂移）"
     git clone --depth 1 https://github.com/destan19/OpenAppFilter.git "$SRC"
   fi
 fi
@@ -83,10 +91,24 @@ echo "源码包校验通过：$SRC （oaf / open-app-filter / luci-app-oaf + zh_
 cd immortalwrt
 grep -q "^src-link $FEED " feeds.conf.default || echo "src-link $FEED $SRC" >> feeds.conf.default
 ./scripts/feeds update -a
+# ImmortalWrt 自带 packages feed 里也有名为 open-app-filter 的源包（老版 appfilter）。
+# feeds install -a 按 feeds.conf 顺序安装，packages 在前会先占住这个源包名，
+# 后面的 oaf feed 被 install_src() 的 $installed{$name} 判定为已安装而静默跳过，
+# 于是 package/feeds/oaf/open-app-filter 不存在，编出来的会是老版服务包。
+# 因此：先卸载同名源包 → 只装 oaf feed → 再全量装其余 feed。
+./scripts/feeds uninstall open-app-filter || true
+rm -f tmp/.packageinfo
+./scripts/feeds install -a -p "$FEED"
 ./scripts/feeds install -a
 for d in oaf open-app-filter luci-app-oaf; do
   [ -f "package/feeds/$FEED/$d/Makefile" ] || die "feed 未装好：package/feeds/$FEED/$d/Makefile 不存在"
 done
+echo "--- feed symlink 指向（应全部指向 $SRC）---"
+for d in oaf open-app-filter luci-app-oaf; do
+  echo "$d -> $(readlink -f "package/feeds/$FEED/$d")"
+done
+echo "--- appfilter 版本（应为 7.0.x）---"
+grep -E '^PKG_(NAME|VERSION):=' "package/feeds/$FEED/open-app-filter/Makefile" || true
 echo "feed 安装校验通过：package/feeds/$FEED/{oaf,open-app-filter,luci-app-oaf}"
 
 step 4
